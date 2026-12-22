@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -416,5 +417,60 @@ func TestMalformedRequestsAreRefused(t *testing.T) {
 	// A request claiming the wrong protocol version is refused too.
 	if got := f.rpc(t, f.read, "tools/list", nil); got.Error != nil {
 		t.Fatalf("a well-formed request failed: %+v", got.Error)
+	}
+}
+
+type nopDrafter struct{}
+
+func (nopDrafter) DraftForAgent(context.Context, ledger.OrgID, int64, []PaymentLine, string) (DraftSummary, error) {
+	return DraftSummary{}, nil
+}
+
+func TestEveryToolSaysWhetherItReads(t *testing.T) {
+	f := newFixture(t)
+	f.mcp.WithDrafter(nopDrafter{})
+	propose, _, err := f.store.IssueMCPToken(context.Background(), f.org.ID, "drafter", store.TierPropose, 0, nil)
+	if err != nil {
+		t.Fatalf("issue token: %v", err)
+	}
+
+	read := map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+	want := map[string]map[string]any{
+		"stelfin_balances":   {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true},
+		"stelfin_treasuries": read,
+		"stelfin_history":    read,
+		"stelfin_proposals":  read,
+		"stelfin_draft_payments": {
+			"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false,
+		},
+	}
+
+	for token, count := range map[string]int{f.read: 4, propose: 5} {
+		reply := f.rpc(t, token, "tools/list", nil)
+		encoded, err := json.Marshal(reply.Result)
+		if err != nil {
+			t.Fatalf("encode: %v", err)
+		}
+		var listed struct {
+			Tools []struct {
+				Name        string         `json:"name"`
+				Title       string         `json:"title"`
+				Annotations map[string]any `json:"annotations"`
+			} `json:"tools"`
+		}
+		if err := json.Unmarshal(encoded, &listed); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if len(listed.Tools) != count {
+			t.Fatalf("listed %d tools, want %d", len(listed.Tools), count)
+		}
+		for _, tool := range listed.Tools {
+			if tool.Title == "" {
+				t.Errorf("%s has no title", tool.Name)
+			}
+			if !maps.Equal(tool.Annotations, want[tool.Name]) {
+				t.Errorf("%s annotations = %v, want %v", tool.Name, tool.Annotations, want[tool.Name])
+			}
+		}
 	}
 }
