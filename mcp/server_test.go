@@ -418,3 +418,48 @@ func TestMalformedRequestsAreRefused(t *testing.T) {
 		t.Fatalf("a well-formed request failed: %+v", got.Error)
 	}
 }
+
+func TestAnUndeclaredArgumentIsRefused(t *testing.T) {
+	f := newFixture(t)
+
+	for _, tc := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"stelfin_history", map[string]any{"limit": 5, "org": 2}},
+		{"stelfin_balances", map[string]any{"org": 2}},
+	} {
+		text, isError := f.callTool(t, f.read, tc.tool, tc.args)
+		if !isError || !strings.Contains(text, `unknown argument "org"`) {
+			t.Errorf("%s: isError = %v, text = %q", tc.tool, isError, text)
+		}
+	}
+
+	if text, isError := f.callTool(t, f.read, "stelfin_history", map[string]any{"limit": 5}); isError {
+		t.Errorf("declared arguments were refused: %s", text)
+	}
+
+	long := strings.Repeat("x", 500)
+	text, isError := f.callTool(t, f.read, "stelfin_balances", map[string]any{long: 1})
+	if !isError || len(text) > 100 {
+		t.Errorf("a long name was not capped: isError = %v, %d bytes", isError, len(text))
+	}
+}
+
+func TestAToolIsNotRunWithAnUndeclaredArgument(t *testing.T) {
+	f := newFixture(t)
+	ran := false
+	f.mcp.tools["stelfin_probe"] = Tool{
+		Name:        "stelfin_probe",
+		InputSchema: schema(nil, nil),
+		Tier:        store.TierRead,
+		Run: func(callContext) (any, error) {
+			ran = true
+			return map[string]any{}, nil
+		},
+	}
+
+	if _, isError := f.callTool(t, f.read, "stelfin_probe", map[string]any{"extra": true}); !isError || ran {
+		t.Errorf("isError = %v, ran = %v", isError, ran)
+	}
+}
