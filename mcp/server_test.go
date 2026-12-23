@@ -474,3 +474,94 @@ func TestEveryToolSaysWhetherItReads(t *testing.T) {
 		}
 	}
 }
+
+func TestAnUndeclaredArgumentIsRefused(t *testing.T) {
+	f := newFixture(t)
+
+	for _, tc := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"stelfin_history", map[string]any{"limit": 5, "org": 2}},
+		{"stelfin_balances", map[string]any{"org": 2}},
+	} {
+		text, isError := f.callTool(t, f.read, tc.tool, tc.args)
+		if !isError || !strings.Contains(text, `unknown argument "org"`) {
+			t.Errorf("%s: isError = %v, text = %q", tc.tool, isError, text)
+		}
+	}
+
+	if text, isError := f.callTool(t, f.read, "stelfin_history", map[string]any{"limit": 5}); isError {
+		t.Errorf("declared arguments were refused: %s", text)
+	}
+
+	long := strings.Repeat("x", 500)
+	text, isError := f.callTool(t, f.read, "stelfin_balances", map[string]any{long: 1})
+	if !isError || len(text) > 100 {
+		t.Errorf("a long name was not capped: isError = %v, %d bytes", isError, len(text))
+	}
+}
+
+func TestAToolIsNotRunWithAnUndeclaredArgument(t *testing.T) {
+	f := newFixture(t)
+	ran := false
+	f.mcp.tools["stelfin_probe"] = Tool{
+		Name:        "stelfin_probe",
+		InputSchema: schema(nil, nil),
+		Tier:        store.TierRead,
+		Run: func(callContext) (any, error) {
+			ran = true
+			return map[string]any{}, nil
+		},
+	}
+
+	if _, isError := f.callTool(t, f.read, "stelfin_probe", map[string]any{"extra": true}); !isError || ran {
+		t.Errorf("isError = %v, ran = %v", isError, ran)
+	}
+}
+
+func TestNotificationsReturnAcceptedWithEmptyBody(t *testing.T) {
+	f := newFixture(t)
+
+	for _, method := range []string{"notifications/initialized", "notifications/cancelled"} {
+		payload := fmt.Sprintf(`{"jsonrpc":"2.0","method":%q}`, method)
+		req, err := http.NewRequest(http.MethodPost, f.server.URL+"/mcp", strings.NewReader(payload))
+		if err != nil {
+			t.Fatalf("request: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+f.read)
+		resp, err := f.server.Client().Do(req)
+		if err != nil {
+			t.Fatalf("do %s: %v", method, err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatalf("read %s: %v", method, err)
+		}
+		if resp.StatusCode != http.StatusAccepted {
+			t.Errorf("%s: status = %d, want %d", method, resp.StatusCode, http.StatusAccepted)
+		}
+		if len(body) != 0 {
+			t.Errorf("%s: body = %q, want empty", method, body)
+		}
+	}
+
+	// ping with an id is still a request and echoes that id.
+	reply := f.rpc(t, f.read, "ping", nil)
+	if reply.Error != nil || string(reply.ID) != "1" {
+		t.Fatalf("ping reply = %+v", reply)
+	}
+
+	// Unauthorised notification still returns 401 before parsing.
+	req, _ := http.NewRequest(http.MethodPost, f.server.URL+"/mcp",
+		strings.NewReader(`{"jsonrpc":"2.0","method":"notifications/initialized"}`))
+	resp, err := f.server.Client().Do(req)
+	if err != nil {
+		t.Fatalf("unauth do: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauth notification status = %d, want %d", resp.StatusCode, http.StatusUnauthorized)
+	}
+}
